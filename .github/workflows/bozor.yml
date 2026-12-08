@@ -1,0 +1,282 @@
+# Bozor APK — GitHub Actions orqali qurish.
+#
+# QANDAY ISHLATILADI
+#   1) Bozor ZIP faylini repo'ga yuklang (yoki loyihani ichiga ochilgan holda yuklang — ikkala usul ishlaydi).
+#   2) Shu faylni repo'da  .github/workflows/bozor.yml  nomi bilan saqlang.
+#   3) "Actions" bo'limida "Bozor APK" o'zi ishga tushadi (yoki "Run workflow" tugmasi).
+#   4) Tayyor APK: ishga tushirish sahifasining pastidagi "Artifacts" yoki repo'ning "Releases" bo'limida.
+#
+# Xato bo'lsa: "APK qurish" qadamining eng pastida qisqa xulosa chiqadi,
+# ish sahifasining tepasida ("Annotations") ham xato qatorlari ko'rinadi.
+#
+# O'z-o'zini yangilash ("Bozorni yangilash") uchun repo OCHIQ (public) bo'lishi kerak:
+# ilova yangi relizlarni GitHub'dan shu repo orqali o'qiydi.
+
+name: Bozor APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bozor-apk
+  cancel-in-progress: true
+
+env:
+  GRADLE_VERSION: "8.10.2"
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Kodni olish
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Loyiha papkasini topish
+        id: src
+        shell: bash
+        run: |
+          set -e
+          ROOT="$GITHUB_WORKSPACE"
+          MARK="uz/bozor/store/MainActivity.kt"
+          ZIP=""
+          while IFS= read -r z; do
+            LIST="$(unzip -l "$z" 2>/dev/null || true)"
+            case "$LIST" in
+              *"$MARK"*)
+                ZIP="$z"
+                break
+                ;;
+            esac
+          done < <(
+            find "$ROOT" -maxdepth 3 -name '*.zip' -not -path '*/.git/*' -print0 | while IFS= read -r -d '' f; do
+              t="$(git -C "$ROOT" log -1 --format=%ct -- "${f#"$ROOT"/}" 2>/dev/null || true)"
+              echo "${t:-0} $f"
+            done | sort -rn | cut -d' ' -f2-
+          )
+          if [ -n "$ZIP" ]; then
+            echo "ZIP topildi: $ZIP"
+            mkdir -p "$RUNNER_TEMP/src"
+            unzip -q -o "$ZIP" -d "$RUNNER_TEMP/src"
+            FOUND="$(find "$RUNNER_TEMP/src" -maxdepth 3 \( -name settings.gradle.kts -o -name settings.gradle \) -print -quit 2>/dev/null || true)"
+            if [ -z "$FOUND" ]; then
+              echo "ZIP ichida Gradle loyihasi topilmadi."
+              exit 1
+            fi
+            ROOT="$(dirname "$FOUND")"
+          elif [ -f "$ROOT/settings.gradle.kts" ] && [ -f "$ROOT/app/src/main/java/$MARK" ]; then
+            echo "Loyiha repo ichida ochilgan holda turibdi."
+          else
+            echo "Repo ichida Bozor loyihasi ham, uning ZIP fayli ham topilmadi."
+            exit 1
+          fi
+          echo "Loyiha papkasi: $ROOT"
+          echo "dir=$ROOT" >> "$GITHUB_OUTPUT"
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK
+        shell: bash
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "SDK: $SDK"
+          SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SM" ]; then
+            yes | "$SM" --licenses > /dev/null 2>&1 || true
+            "$SM" "platforms;android-35" "build-tools;35.0.0" > /dev/null 2>&1 || true
+          fi
+          ls "$SDK/platforms" 2>/dev/null || true
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Versiya
+        shell: bash
+        run: |
+          echo "BUILD_CODE=$(( $(date +%s) / 60 ))" >> "$GITHUB_ENV"
+          echo "BUILD_NAME=1.0.${{ github.run_number }}" >> "$GITHUB_ENV"
+
+      - name: Shaxsiy imzo kaliti (ixtiyoriy)
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KS_KEYPASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$KS_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${KS_KEYPASS:-$KS_PASS}" >> "$GITHUB_ENV"
+            echo "Shaxsiy kalit ishlatiladi."
+          else
+            echo "Repo ichidagi tayyor kalit ishlatiladi."
+          fi
+
+      - name: APK qurish
+        working-directory: ${{ steps.src.outputs.dir }}
+        shell: bash
+        run: |
+          set +e
+          set +o pipefail
+          LOG="$RUNNER_TEMP/gradle.log"
+          D1="$RUNNER_TEMP/digest1.txt"
+          D2="$RUNNER_TEMP/digest2.txt"
+          : > "$LOG"
+
+          digest() {
+            local f="$1" n
+            echo "== Bajarilmagan vazifalar =="
+            grep -E '^> Task .* FAILED' "$f" | sort -u | head -n 4
+            n="$(grep -cE '^e: ' "$f")"
+            if [ "${n:-0}" -gt 0 ]; then
+              echo
+              echo "== Kotlin xatolari ($n ta) =="
+              grep -E '^e: ' "$f" | sed -E 's#file://[^ ]*/uz/bozor/store/##' | awk '!s[$0]++' | head -n 40
+            fi
+            echo
+            echo "== Gradle xulosasi =="
+            awk '/What went wrong/{p=1;next} /^\* Try:/{p=0} p' "$f" | grep -vE '^[[:space:]]*$' | head -n 12
+            if [ "${n:-0}" -eq 0 ]; then
+              echo
+              echo "== Boshqa xatolar =="
+              grep -E 'AAPT|ERROR:|Missing class|Could not (find|resolve|get|download)|Duplicate class|Manifest merger failed|Unsupported|OutOfMemory|No space left|Caused by' "$f" | awk '!s[$0]++' | head -n 20
+              echo
+              echo "== Jurnal oxiri =="
+              tail -n 20 "$f"
+            fi
+            echo
+            echo "== Muhit =="
+            echo "Java: $(java -version 2>&1 | grep -m 1 'version')"
+            echo "CPU: $(nproc 2>/dev/null), RAM: $(free -m 2>/dev/null | awk '/^Mem:/{print $2" MB jami, "$7" MB bosh"}')"
+            echo "Kalit fayli: $(ls signing 2>/dev/null | tr '\n' ' ')"
+            echo "SDK: $(ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}/platforms" 2>/dev/null | tr '\n' ' ')"
+            return 0
+          }
+
+          annotate() {
+            local level="$1" f="$2" l
+            awk '/^== Muhit ==/{exit} 1' "$f" | grep -vE '^(==|[[:space:]]*$)' | head -n 10 | while IFS= read -r l; do
+              l="$(printf '%s' "$l" | tr -d '\r' | sed 's/%/%25/g')"
+              echo "::${level} title=Qurish xatosi::${l:0:280}"
+            done
+            return 0
+          }
+
+          summary() {
+            {
+              echo "### $1"
+              echo '```'
+              cat "$2"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            return 0
+          }
+
+          run_gradle() {
+            gradle --no-daemon --console=plain --continue "$@" assembleRelease 2>&1 | tee -a "$LOG"
+            return "${PIPESTATUS[0]}"
+          }
+
+          run_gradle
+          RC=$?
+
+          if [ "$RC" -ne 0 ] && grep -qE '^> Task :app:(minify|shrink|optimize)[A-Za-z0-9]* FAILED' "$LOG"; then
+            digest "$LOG" > "$D1"
+            echo
+            echo "=============== R8 (kichraytirish) xato berdi ==============="
+            cat "$D1"
+            echo "=============================================================="
+            summary "R8 xatosi (ilova kichraytirishsiz qayta quriladi)" "$D1"
+            annotate warning "$D1"
+            cp "$LOG" "$RUNNER_TEMP/gradle-r8.log"
+            : > "$LOG"
+            echo
+            echo "Qayta urinish: kichraytirishsiz qurilyapti..."
+            run_gradle -Pbozor.noMinify=true
+            RC=$?
+          fi
+
+          if [ "$RC" -ne 0 ]; then
+            digest "$LOG" > "$D2"
+            echo
+            echo "====================== XATO XULOSASI ======================"
+            cat "$D2"
+            echo "==========================================================="
+            summary "Qurish xatosi (qisqacha)" "$D2"
+            annotate error "$D2"
+          fi
+          exit "$RC"
+
+      - name: Jurnalni saqlash (xato bo'lsa)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gradle-jurnali
+          path: |
+            ${{ runner.temp }}/gradle.log
+            ${{ runner.temp }}/gradle-r8.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: APK ni tayyorlash
+        id: apk
+        working-directory: ${{ steps.src.outputs.dir }}
+        shell: bash
+        run: |
+          set -e
+          SRC="$(find app/build/outputs/apk/release -name '*.apk' -print -quit 2>/dev/null || true)"
+          if [ -z "$SRC" ]; then
+            echo "Qurilgan APK topilmadi."
+            exit 1
+          fi
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$OUT"
+          APK="$OUT/Bozor-$BUILD_NAME.apk"
+          cp "$SRC" "$APK"
+          SHA="$(sha256sum "$APK" | cut -d' ' -f1)"
+          printf 'Bozor %s\n\nversionCode: %s\nsha256: %s\n' "$BUILD_NAME" "$BUILD_CODE" "$SHA" > "$OUT/notes.txt"
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          echo "notes=$OUT/notes.txt" >> "$GITHUB_OUTPUT"
+          ls -l "$APK"
+          echo "sha256: $SHA"
+          APKSIGNER="$(ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK" 2>&1 | head -n 6 || true
+          fi
+
+      - name: APK ni yuklab qo'yish (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bozor-APK
+          path: ${{ steps.apk.outputs.apk }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Reliz e'lon qilish (o'z-o'zini yangilash uchun)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="v$BUILD_NAME"
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag > /dev/null 2>&1 || true
+          gh release create "$TAG" "${{ steps.apk.outputs.apk }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Bozor $BUILD_NAME" \
+            --notes-file "${{ steps.apk.outputs.notes }}"
